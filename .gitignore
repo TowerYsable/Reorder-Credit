@@ -1,0 +1,13 @@
+# Cross-compiler outputs (regenerate with build_tofino2.sh on an SDE host)
+/build/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS/editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
