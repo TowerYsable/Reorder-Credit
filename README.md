@@ -39,55 +39,6 @@ The verdict table is:
 | Future gap | 1 <= delta < 2^23 | drop | 3 |
 | Old reorder | 2^23 <= delta < 2^24-1 | drop | 2 |
 
-## Directory layout
-
-    .
-    +-- src/rc_gate.p4
-    |     Native Tofino2/T2NA P4 program.
-    +-- build_tofino2.sh
-    |     Native BF-SDE 9.7.0 build wrapper.
-    +-- deploy/load_rc_gate_tofino2.sh
-    |     Install build artifacts and, with --restart, reload bf_switchd.
-    +-- scripts/bfrt_setup.py
-    |     Install one full-key context through embedded BFRT Python.
-    +-- scripts/bfrt_reset.py
-    |     Clear counters and return the watched register to sentinel.
-    +-- scripts/bfrt_read.py
-    |     Synchronize/read counters and the per-pipe gate register.
-    +-- scripts/pkt_tx_cli.py
-    |     Generate a ucli raw-frame batch for the hardware smoke test.
-    +-- scripts/summarize_resources.py
-    |     Convert BF-SDE logs into a human-readable placement summary.
-    +-- tests/test_gate_verdict.py
-    |     RFC1982 executable oracle.
-    +-- tests/test_packet_encoder.py
-    |     Check the generated Ethernet/IPv4/UDP/BTH test frames.
-    +-- run_hw_test.sh
-    |     Tofino2 hardware smoke-test driver.
-    +-- src/rc_leaf.p4
-    |     Full-leaf T2NA P4 program (Gatekeeper + dual-ledger arbiter
-    |     + PSN gate + TM FIFO + fence).
-    +-- build_tofino2_full.sh
-    |     BF-SDE 9.7.0 build wrapper for the full leaf.
-    +-- run_hw_test_leaf.sh
-    |     Partial live bring-up emitter for the full leaf.
-    +-- scripts/bfrt_leaf_setup.py
-    |     Program role/context/ledger/ports/path/boundary/rewrite tables.
-    +-- scripts/bfrt_leaf_reset.py
-    |     Reset counters and per-context/ledger state for the full leaf.
-    +-- scripts/bfrt_leaf_read.py
-    |     Read owner/gatekeeper/boundary/cursor/fence/occupancy/ledger state.
-    +-- scripts/pkt_leaf_tx_cli.py
-    |     Emit data/tagged/control/marker uCLI frames for the full leaf.
-    +-- tests/test_leaf_model.py
-    |     Executable Python model/oracle of the full-leaf state machines.
-    +-- tests/test_leaf_packet_encoder.py
-    |     Full-leaf frame encoder checks (54/70/72/22 B).
-    +-- tests/test_p4_static.py
-    |     Source-only const-entry/action-arity and BFRT signature checks.
-    +-- Makefile
-    +-- README.md
-
 ## Host-only validation
 
 The semantic checks do not require a switch and use only Python 3:
