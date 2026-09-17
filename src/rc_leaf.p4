@@ -211,8 +211,6 @@ struct metadata_t {
     bit<8>  cfg_old_path;
     bit<8>  cfg_new_path;
     bit<16> cfg_cost;
-    bit<24> ctrl_u;
-    bit<24> ctrl_b;
     PortId_t old_port;
     PortId_t new_port;
     PortId_t rnic_port;
@@ -248,7 +246,6 @@ struct metadata_t {
     bit<1>  tag_d_zero;
     bit<1>  tag_d_sign;
     bit<1>  tag_l_sign;
-    bit<24> span_d;
     bit<8>  tag_du_hi;
     bit<16> tag_du_lo;
     bit<8>  tag_dl_hi;
@@ -277,7 +274,7 @@ struct metadata_t {
 
     /* Precomputed CAS operands, split into legal SALU widths. */
     bit<8>  q_new;
-    bit<16> h_expected;
+    bit<8>  h_expected;
     bit<16> h_new;
     bit<8>  pool_expected;
     bit<8>  pool_new;
@@ -393,7 +390,6 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.ctrl_old_path = 8w0; m.ctrl_new_path = 8w0;
         m.cfg_old_path = 8w1; m.cfg_new_path = 8w2;
         m.ctrl_cost = 16w0; m.cfg_cost = 16w7;
-        m.ctrl_u = 24w0; m.ctrl_b = 24w0;
                 m.old_port = 0; m.new_port = 0; m.rnic_port = 0;
         m.cpu_port = 0; m.recirc_port = 0; m.peer_port = 0;
         m.hold_port = 0; m.fifo_port = 0;
@@ -408,7 +404,6 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.delta_zero = 1w1; m.delta_dup = 1w0; m.delta_sign = 1w0;
         m.left_zero = 1w1; m.left_sign = 1w0;
         m.tag_d_zero = 1w1; m.tag_d_sign = 1w0; m.tag_l_sign = 1w0;
-        m.span_d = 24w0;
         m.tag_du_hi = 8w0; m.tag_du_lo = 16w0;
         m.tag_dl_hi = 8w0; m.tag_dl_lo = 16w0;
         m.marker_kick = 1w0; m.marker_post = 1w0;
@@ -428,7 +423,7 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.l_op = 8w0;
 
         m.q_new = 8w0;
-        m.h_expected = 16w0; m.h_new = 16w0;
+        m.h_expected = 8w0; m.h_new = 16w0;
         m.pool_expected = 8w0; m.pool_new = 8w0;
         m.old_pool = 8w0; m.old_q = 8w0; m.old_h = 8w0;
         m.owner_expected = 32w0;
@@ -858,7 +853,10 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
      * bit; no metadata branch is needed inside an action. */
     action a_guard_noop() { }
     action a_control_span_math() {
-        m.span_d = m.ctrl_b - m.ctrl_u;
+        bit<24> d = hdr.rc_control.boundary_end -
+                    hdr.rc_control.boundary_start;
+        m.scratch_hi = d[23:16];
+        m.scratch_lo = d[15:0];
     }
     table t_control_span_math {
         key = { m.subtype : exact; }
@@ -870,18 +868,22 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     action a_control_span_ok() { m.span_ok = 1w1; }
     action a_control_span_bad() { m.span_ok = 1w0; }
     table t_control_span {
-        key = { m.subtype : exact; m.span_d : ternary; }
+        key = {
+            m.subtype      : exact;
+            m.scratch_hi   : ternary;
+            m.scratch_lo   : ternary;
+        }
         actions = { a_control_span_ok; a_control_span_bad; }
         const entries = {
             /* REQUEST/CLEAR have no CLAIM boundary.  For CLAIM, d is unsigned
              * in the RFC1982 forward half-space; accept 0..2047 as one aligned
              * TCAM prefix and 2048 exactly.  Negative/forward values >=2049
              * miss to the fail-closed default. */
-            (CTRL_REQUEST,     _) : a_control_span_ok();
-            (CTRL_CLEAR_ACK,   _) : a_control_span_ok();
-            (CTRL_SPEND_CLAIM, 24w0x000000 &&& 24w0xFFF800)
+            (CTRL_REQUEST,     _, _) : a_control_span_ok();
+            (CTRL_CLEAR_ACK,   _, _) : a_control_span_ok();
+            (CTRL_SPEND_CLAIM, 8w0, 16w0x0000 &&& 16w0xF800)
                 : a_control_span_ok();
-            (CTRL_SPEND_CLAIM, 24w2048)
+            (CTRL_SPEND_CLAIM, 8w0, 16w2048)
                 : a_control_span_ok();
         }
         size = 16;
@@ -1172,57 +1174,59 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     action a_ledger_prep_request() {
         bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
         bit<9> dq = (1w0 ++ m.old_q) + (1w0 ++ m.q_cfg);
-        bit<17> dh = (9w0 ++ m.old_h) + (9w0 ++ hcfg);
-        m.q_new = (bit<8>) dq[7:0];
-        m.h_expected = dh[15:0];
+        bit<9> dh = (1w0 ++ m.old_h) + (1w0 ++ hcfg);
+        /* Eight-bit ALU destinations avoid constant zero-extension while the
+         * independent carry bits report overflow/borrow. */
+        m.q_new = m.old_q + m.q_cfg;
+        m.h_expected = m.old_h + hcfg;
         m.pool_new = m.old_pool;
         m.pool_ok = 1w1;
         m.q_full = dq[8:8];
-        m.h_full = dh[16:16];
+        m.h_full = dh[8:8];
         m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
     action a_ledger_prep_claim() {
         bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
         bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
-        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        bit<9> dh = (1w0 ++ m.old_h) - (1w0 ++ hcfg);
         bit<9> dcap = (1w0 ++ m.old_pool) -
                       (1w0 ++ (bit<8>) POOL_FIFOS);
         m.q_new = m.old_q - m.q_cfg;
-        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.h_expected = m.old_h - hcfg;
         m.pool_new = m.old_pool + 8w1;
         m.pool_ok = dcap[8:8];
         m.q_full = dq[8:8];
-        m.h_full = dh[16:16];
+        m.h_full = dh[8:8];
         m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
     action a_ledger_prep_return() {
         bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
         bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
-        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        bit<9> dh = (1w0 ++ m.old_h) - (1w0 ++ hcfg);
         m.q_new = m.old_q - m.q_cfg;
-        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.h_expected = m.old_h - hcfg;
         m.pool_new = m.old_pool;
         m.pool_ok = 1w1;
         m.q_full = dq[8:8];
-        m.h_full = dh[16:16];
+        m.h_full = dh[8:8];
         m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
     action a_ledger_prep_clear() {
         bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
         bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
-        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        bit<9> dh = (1w0 ++ m.old_h) - (1w0 ++ hcfg);
         bit<9> dp = (1w0 ++ m.old_pool) - 9w1;
         m.q_new = m.old_q - m.q_cfg;
-        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.h_expected = m.old_h - hcfg;
         m.pool_new = m.old_pool - 8w1;
         m.pool_ok = dp[8:8];
         m.q_full = dq[8:8];
-        m.h_full = dh[16:16];
+        m.h_full = dh[8:8];
         m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
     action a_ledger_prep_noop() {
         m.q_new = m.old_q;
-        m.h_expected = 8w0 ++ m.old_h;
+        m.h_expected = 8w0;
         m.pool_new = m.old_pool;
         m.pool_ok = 1w1;
         m.q_full = 1w0;
@@ -1252,14 +1256,14 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         m.q_full = 1w0; m.h_full = 1w0; m.pool_ok = 1w1;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_req_admit_keep() {
         m.req_valid = 1w1;
         m.q_full = 1w0; m.h_full = 1w0; m.pool_ok = 1w1;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_claim_ok() {
         m.pool_ok = 1w1; m.owner_code = 8w2;
@@ -1270,82 +1274,82 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         m.pool_ok = 1w1;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.old_pool ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_refund_zq_hh() {
         m.pool_ok = 1w1; m.q_new = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.old_pool ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_refund_qq_zh() {
-        m.pool_ok = 1w1; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.h_expected = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.old_pool ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_refund_zq_zh() {
-        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.old_pool ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_refund_retire() {
-        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 8w0;
         m.owner_code = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.old_pool ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ 5w0);
+             m.h_expected ++ 5w0);
     }
 
     action a_clear_qq_hh_keep_pool() {
         m.pool_ok = 1w1;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_zq_hh_keep_pool() {
         m.pool_ok = 1w1; m.q_new = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_qq_zh_keep_pool() {
-        m.pool_ok = 1w1; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.h_expected = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_zq_zh_keep_pool() {
-        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_qq_hh_zero_pool() {
         m.pool_ok = 1w1; m.pool_new = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_zq_hh_zero_pool() {
         m.pool_ok = 1w1; m.q_new = 8w0; m.pool_new = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_qq_zh_zero_pool() {
-        m.pool_ok = 1w1; m.h_expected = 16w0; m.pool_new = 8w0;
+        m.pool_ok = 1w1; m.h_expected = 8w0; m.pool_new = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+             m.h_expected ++ m.owner_code[4:0]);
     }
     action a_clear_zq_zh_zero_pool() {
-        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 8w0;
         m.pool_new = 8w0; m.owner_code = 8w0;
         m.ledger_new = (bit<32>)
             (4w0 ++ m.pool_new ++ m.q_new ++
-             (bit<8>) m.h_expected[7:0] ++ 5w0);
+             m.h_expected ++ 5w0);
     }
 
     table t_ledger_pack {
@@ -1357,8 +1361,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             m.h_full             : exact;
             m.old_pool           : ternary;
             m.q_new              : ternary;
-            m.h_expected[15:8]   : ternary;
-            m.h_expected[7:0]    : ternary;
+            m.h_expected         : ternary;
             m.rv_ledger[4:0]     : ternary;
         }
         actions = {
@@ -1375,49 +1378,49 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         const entries = {
             /* REQUEST: no q/h carry, q in 0..16 and h in 0..240.
              * Ternary masks split the byte ranges into TCAM prefixes. */
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0,                8w240, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0,                8w240, 5w0) : a_req_admit_code0();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0,                8w240, _) : a_req_admit_keep();
-            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0,                8w240, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w240, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w240, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w240, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w240, _) : a_req_admit_keep();
 
-            (CTRL_SPEND_CLAIM,   1w0, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, 8w0, _) : a_refund_retire();
-            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, 8w0, _) : a_refund_retire();
+            (CTRL_SPEND_CLAIM,   1w0, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, _) : a_refund_retire();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, _) : a_refund_retire();
 
-            (CTRL_SPEND_CLAIM, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_claim_ok();
-            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w0, _, _, _, _, _) : a_refund_qq_hh();
-            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w0, _, _, _, _, _) : a_refund_zq_hh();
-            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w1, _, _, _, _, _) : a_refund_qq_zh();
-            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w1, _, _, _, _, _) : a_refund_zq_zh();
+            (CTRL_SPEND_CLAIM, 1w1, 1w1, 1w0, 1w0, _, _, _, _) : a_claim_ok();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w0, _, _, _, _) : a_refund_qq_hh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w0, _, _, _, _) : a_refund_zq_hh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w1, _, _, _, _) : a_refund_qq_zh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w1, _, _, _, _) : a_refund_zq_zh();
 
-            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_refund_qq_hh();
-            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w0, _, _, _, _, _) : a_refund_zq_hh();
-            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w1, _, _, _, _, _) : a_refund_qq_zh();
-            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, _, _, _, _, _) : a_refund_zq_zh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w0, _, _, _, _) : a_refund_qq_hh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w0, _, _, _, _) : a_refund_zq_hh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w1, _, _, _, _) : a_refund_qq_zh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, _, _, _, _) : a_refund_zq_zh();
 
-            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_clear_qq_hh_keep_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w0, _, _, _, _, _) : a_clear_zq_hh_keep_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w1, _, _, _, _, _) : a_clear_qq_zh_keep_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w1, _, _, _, _, _) : a_clear_zq_zh_keep_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w0, _, _, _, _, _) : a_clear_qq_hh_zero_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w0, _, _, _, _, _) : a_clear_zq_hh_zero_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w1, _, _, _, _, _) : a_clear_qq_zh_zero_pool();
-            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w1, _, _, _, _, _) : a_clear_zq_zh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w0, _, _, _, _) : a_clear_qq_hh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w0, _, _, _, _) : a_clear_zq_hh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w1, _, _, _, _) : a_clear_qq_zh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w1, _, _, _, _) : a_clear_zq_zh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w0, _, _, _, _) : a_clear_qq_hh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w0, _, _, _, _) : a_clear_zq_hh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w1, _, _, _, _) : a_clear_qq_zh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w1, _, _, _, _) : a_clear_zq_zh_zero_pool();
         }
         size = 128;
         default_action = a_ledger_pack_noop();
@@ -2559,8 +2562,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             m.ctrl_old_path = hdr.rc_control.old_path;
             m.ctrl_new_path = hdr.rc_control.new_path;
             m.ctrl_cost = hdr.rc_control.committed_cost;
-            m.ctrl_u = hdr.rc_control.boundary_start;
-            m.ctrl_b = hdr.rc_control.boundary_end;
         }
         if (m.is_control == 1w1) {
             m.boundary_hi_word =
