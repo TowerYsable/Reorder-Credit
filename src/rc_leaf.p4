@@ -248,6 +248,7 @@ struct metadata_t {
     bit<1>  tag_d_zero;
     bit<1>  tag_d_sign;
     bit<1>  tag_l_sign;
+    bit<24> span_d;
     bit<8>  tag_du_hi;
     bit<16> tag_du_lo;
     bit<8>  tag_dl_hi;
@@ -275,7 +276,6 @@ struct metadata_t {
     bit<8>  l_op;
 
     /* Precomputed CAS operands, split into legal SALU widths. */
-    bit<8>  q_expected;
     bit<8>  q_new;
     bit<16> h_expected;
     bit<16> h_new;
@@ -286,8 +286,13 @@ struct metadata_t {
     bit<8>  old_h;
     bit<32> owner_expected;
     bit<32> owner_new;
-    bit<64> boundary_pair;
+    bit<32> boundary_hi_word;
+    bit<32> boundary_lo_word;
+    bit<32> rv_boundary_hi;
+    bit<32> rv_boundary_lo;
+    bit<1>  boundary_arm;
     bit<1>  owner_written;
+    bit<1>  owner_attempt;
     bit<8>  owner_code;
     bit<32> gk_expected;
     bit<32> gk_new;
@@ -403,6 +408,7 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.delta_zero = 1w1; m.delta_dup = 1w0; m.delta_sign = 1w0;
         m.left_zero = 1w1; m.left_sign = 1w0;
         m.tag_d_zero = 1w1; m.tag_d_sign = 1w0; m.tag_l_sign = 1w0;
+        m.span_d = 24w0;
         m.tag_du_hi = 8w0; m.tag_du_lo = 16w0;
         m.tag_dl_hi = 8w0; m.tag_dl_lo = 16w0;
         m.marker_kick = 1w0; m.marker_post = 1w0;
@@ -421,7 +427,7 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.grant_en = 1w0;
         m.l_op = 8w0;
 
-        m.q_expected = 8w0; m.q_new = 8w0;
+        m.q_new = 8w0;
         m.h_expected = 16w0; m.h_new = 16w0;
         m.pool_expected = 8w0; m.pool_new = 8w0;
         m.old_pool = 8w0; m.old_q = 8w0; m.old_h = 8w0;
@@ -431,7 +437,11 @@ parser RcIngressParser(packet_in pkt, out headers_t hdr, out metadata_t m,
         m.ledger_new = 32w0;
         m.ledger_claim_new = 32w0;
         m.ledger_refund_new = 32w0;
-        m.boundary_pair = 64w0;
+        m.boundary_hi_word = 32w0;
+        m.boundary_lo_word = 32w0;
+        m.rv_boundary_hi = 32w0;
+        m.rv_boundary_lo = 32w0;
+        m.boundary_arm = 1w0;
         m.gk_expected = 32w0; m.gk_new = 32w0;
         m.cur_state_expected = ST_FREE; m.cur_state_new = ST_FREE;
         m.cur_psn_expected_hi = UNSET_PSN_HI;
@@ -655,29 +665,32 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         }
     };
 
-    /* Immutable boundary pair in one legal 64-bit state word:
-     * [63:32]=u ([55:48]=PSN high, [47:32]=PSN low),
-     * [31:0] =b ([23:16]=PSN high, [15:0] =PSN low).
-     * BF-SDE 9.7.0 folds 64-bit compile-time sentinels through a signed host
-     * int, so zero is the reset/unpublished marker and BFRT reset clears it.
-     * A single stateful read serves both endpoint comparisons on data. */
-    Register<bit<64>, bit<32>>(CONTEXT_COUNT, 0) boundary_reg;
-    RegisterAction<bit<64>, bit<32>, bit<64>>(boundary_reg) boundary_peek_ra = {
-        void apply(inout bit<64> s, out bit<64> rv) { rv = s; }
-    };
-    RegisterAction<bit<64>, bit<32>, bit<64>>(boundary_reg) boundary_set_ra = {
-        void apply(inout bit<64> s, out bit<64> rv) {
+    /* Immutable boundary pair split into legal 32-bit SALU words:
+     * high = [valid(1), reserved(7), U(24)], low = [reserved(8), B(24)].
+     * Clear invalidates high before touching low.  Claim writes low first
+     * and publishes the valid high word only after the B half is present. */
+    Register<bit<32>, bit<32>>(CONTEXT_COUNT, 0) boundary_hi_reg;
+    RegisterAction<bit<32>, bit<32>, bit<32>>(boundary_hi_reg) boundary_hi_peek_clr_ra = {
+        void apply(inout bit<32> s, out bit<32> rv) {
             rv = s;
-            if ((s == 64w0) && (m.context_ok == 1w1) &&
-                (m.pool_ok == 1w1)) {
-                s = m.boundary_pair;
+            if (m.clear_ready == 1w1) { s = 32w0; }
+        }
+    };
+    RegisterAction<bit<32>, bit<32>, bit<32>>(boundary_hi_reg) boundary_hi_commit_ra = {
+        void apply(inout bit<32> s, out bit<32> rv) {
+            rv = s;
+            if ((s == 32w0) && (m.boundary_arm == 1w1)) {
+                s = m.boundary_hi_word;
             }
         }
     };
-    RegisterAction<bit<64>, bit<32>, bit<64>>(boundary_reg) boundary_clr_ra = {
-        void apply(inout bit<64> s, out bit<64> rv) {
+
+    Register<bit<32>, bit<32>>(CONTEXT_COUNT, 0) boundary_lo_reg;
+    RegisterAction<bit<32>, bit<32>, bit<32>>(boundary_lo_reg) boundary_lo_ra = {
+        void apply(inout bit<32> s, out bit<32> rv) {
             rv = s;
-            if (m.clear_ready == 1w1) { s = 64w0; }
+            if (m.boundary_arm == 1w1) { s = m.boundary_lo_word; }
+            if (m.clear_ready == 1w1) { s = 32w0; }
         }
     };
 
@@ -686,15 +699,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
      * The earlier split form needed three peeks and three CAS tables on the
      * destination critical path; this form uses one read and one atomic CAS. */
     Register<bit<32>, bit<32>>(CONTEXT_COUNT, 32w0x00FFFFFF) cursor_reg;
-    RegisterAction<bit<32>, bit<32>, bit<32>>(cursor_reg) cur_peek_ra = {
-        void apply(inout bit<32> s, out bit<32> rv) { rv = s; }
-    };
-    RegisterAction<bit<32>, bit<32>, bit<32>>(cursor_reg) cur_cas_ra = {
-        void apply(inout bit<32> s, out bit<32> rv) {
-            rv = s;
-            if (s == m.cur_expected_word) { s = m.cur_new_word; }
-        }
-    };
     RegisterAction<bit<32>, bit<32>, bit<32>>(cursor_reg) cur_clear_ra = {
         void apply(inout bit<32> s, out bit<32> rv) {
             rv = s;
@@ -854,11 +858,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
      * bit; no metadata branch is needed inside an action. */
     action a_guard_noop() { }
     action a_control_span_math() {
-        bit<24> d = m.ctrl_b - m.ctrl_u;
-        bit<24> r = d - (bit<24>) KMAX_SPAN;
-        m.tag_d_sign = d[23:23];
-        m.scratch_hi = r[23:16];
-        m.scratch_lo = r[15:0];
+        m.span_d = m.ctrl_b - m.ctrl_u;
     }
     table t_control_span_math {
         key = { m.subtype : exact; }
@@ -870,21 +870,18 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     action a_control_span_ok() { m.span_ok = 1w1; }
     action a_control_span_bad() { m.span_ok = 1w0; }
     table t_control_span {
-        key = { m.subtype : exact; m.tag_d_sign : ternary;
-                m.scratch_hi : ternary; m.scratch_lo : ternary; }
+        key = { m.subtype : exact; m.span_d : ternary; }
         actions = { a_control_span_ok; a_control_span_bad; }
         const entries = {
-            /* Span is a CLAIM-only predicate. For CLAIM accept r=d-Kmax==0
-             * or signed-negative r (0 <= d < Kmax). Positive r means d>Kmax;
-             * d[23]=1 means outside one RFC1982 half-space. Both miss to the
-             * fail-closed default. REQUEST/CLEAR carry no CLAIM boundary. */
-            (CTRL_REQUEST,     _, _,                   _)
+            /* REQUEST/CLEAR have no CLAIM boundary.  For CLAIM, d is unsigned
+             * in the RFC1982 forward half-space; accept 0..2047 as one aligned
+             * TCAM prefix and 2048 exactly.  Negative/forward values >=2049
+             * miss to the fail-closed default. */
+            (CTRL_REQUEST,     _) : a_control_span_ok();
+            (CTRL_CLEAR_ACK,   _) : a_control_span_ok();
+            (CTRL_SPEND_CLAIM, 24w0x000000 &&& 24w0xFFF800)
                 : a_control_span_ok();
-            (CTRL_CLEAR_ACK,   _, _,                   _)
-                : a_control_span_ok();
-            (CTRL_SPEND_CLAIM, 1w0, 8w0,               16w0x0000)
-                : a_control_span_ok();
-            (CTRL_SPEND_CLAIM, 1w0, 8w0x80 &&& 8w0x80, _)
+            (CTRL_SPEND_CLAIM, 24w2048)
                 : a_control_span_ok();
         }
         size = 16;
@@ -909,7 +906,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     action a_control_bundle_ok() { m.bundle_eq = 1w1; }
     action a_control_bundle_bad() { m.bundle_eq = 1w0; }
     table t_control_bundle {
-        key = { m.subtype : exact; m.scratch_hi : exact; m.scratch_lo : exact; }
+        key = { m.subtype : exact; m.scratch_hi : ternary; m.scratch_lo : ternary; }
         actions = { a_control_bundle_ok; a_control_bundle_bad; }
         const entries = {
             (CTRL_REQUEST,     8w0, 16w0) : a_control_bundle_ok();
@@ -1044,8 +1041,17 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         default_action = a_clear_not_ready();
     }
 
-    action a_grant_inc() { m.rv_grant = grant_inc_ra.execute(32w0); }
-    action a_grant_skip() { m.rv_grant = 32w0; }
+    action a_grant_inc() {
+        bit<32> g = grant_inc_ra.execute(32w0);
+        m.rv_grant = g;
+        m.owner_expected = 32w0;
+        m.owner_new = (bit<32>) (ST_GRANTED ++ (bit<24>) g[23:0]);
+    }
+    action a_grant_skip() {
+        m.rv_grant = 32w0;
+        m.owner_expected = 32w0;
+        m.owner_new = (bit<32>) (ST_GRANTED ++ 24w0);
+    }
     table t_grant {
         key = { m.grant_en : exact; }
         actions = { a_grant_inc; a_grant_skip; }
@@ -1056,70 +1062,73 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         default_action = a_grant_skip();
     }
 
-    action a_owner_req_candidate() {
-        m.owner_expected = 32w0;
-        m.owner_new = (bit<32>) (ST_GRANTED ++ (bit<24>) m.rv_grant[23:0]);
+    /* Five narrow tables avoid the unsupported >32-bit SALU return.  A
+     * RegisterAction result is carried as a whole 32-bit metadata word; all
+     * slicing happens only after crossing another table boundary. */
+    action a_boundary_hi_pre() {
+        m.rv_boundary_hi = boundary_hi_peek_clr_ra.execute(m.ctx);
     }
-    table t_owner_req_candidate {
-        actions = { a_owner_req_candidate; }
-        default_action = a_owner_req_candidate();
+    table t_boundary_state {
+        actions = { a_boundary_hi_pre; }
+        default_action = a_boundary_hi_pre();
         size = 1;
     }
 
-    /* One stateful boundary table replaces separate u/b stateful accesses. */
-    action boundary_unpack(bit<64> r) {
-        m.boundaries_valid = (bit<1>) r[63:63];
-        m.rv_bu_hi = (bit<8>) r[55:48];
-        m.rv_bu_lo = (bit<16>) r[47:32];
-        m.rv_bb_hi = (bit<8>) r[23:16];
-        m.rv_bb_lo = (bit<16>) r[15:0];
-        m.data_bu_hi = m.rv_bu_hi;
-        m.data_bu_lo = m.rv_bu_lo;
-        m.rv_bu24 = (bit<24>) (m.rv_bu_hi ++ m.rv_bu_lo);
-        m.rv_bb24 = (bit<24>) (m.rv_bb_hi ++ m.rv_bb_lo);
+    action a_boundary_guard() {
+        bit<32> hi = m.rv_boundary_hi;
+        m.boundaries_valid = (bit<1>) hi[31:31];
+        m.rv_bu_hi = (bit<8>) hi[23:16];
+        m.rv_bu_lo = (bit<16>) hi[15:0];
+        m.data_bu_hi = (bit<8>) hi[23:16];
+        m.data_bu_lo = (bit<16>) hi[15:0];
+        m.rv_bu24 = (bit<24>) (hi[23:16] ++ hi[15:0]);
+        m.rv_bb_hi = 8w0;
+        m.rv_bb_lo = 16w0;
+        m.rv_bb24 = 24w0;
+        m.boundary_arm = 1w0;
     }
-    action a_boundary_set() {
-        bit<64> r = boundary_set_ra.execute(m.ctx);
-        m.boundaries_valid = (bit<1>) r[63:63];
-        m.rv_bu_hi = (bit<8>) r[55:48]; m.rv_bu_lo = (bit<16>) r[47:32];
-        m.rv_bb_hi = (bit<8>) r[23:16]; m.rv_bb_lo = (bit<16>) r[15:0];
-        m.data_bu_hi = m.rv_bu_hi; m.data_bu_lo = m.rv_bu_lo;
-        m.rv_bu24 = (bit<24>) (m.rv_bu_hi ++ m.rv_bu_lo);
-        m.rv_bb24 = (bit<24>) (m.rv_bb_hi ++ m.rv_bb_lo);
+    table t_boundary_guard {
+        actions = { a_boundary_guard; }
+        default_action = a_boundary_guard();
+        size = 1;
     }
-    action a_boundary_clr() {
-        bit<64> r = boundary_clr_ra.execute(m.ctx);
-        m.boundaries_valid = (bit<1>) r[63:63];
-        m.rv_bu_hi = (bit<8>) r[55:48]; m.rv_bu_lo = (bit<16>) r[47:32];
-        m.rv_bb_hi = (bit<8>) r[23:16]; m.rv_bb_lo = (bit<16>) r[15:0];
-        m.data_bu_hi = m.rv_bu_hi; m.data_bu_lo = m.rv_bu_lo;
-        m.rv_bu24 = (bit<24>) (m.rv_bu_hi ++ m.rv_bu_lo);
-        m.rv_bb24 = (bit<24>) (m.rv_bb_hi ++ m.rv_bb_lo);
+    action a_boundary_low() {
+        m.rv_boundary_lo = boundary_lo_ra.execute(m.ctx);
     }
-    action a_boundary_peek() {
-        bit<64> r = boundary_peek_ra.execute(m.ctx);
-        m.boundaries_valid = (bit<1>) r[63:63];
-        m.rv_bu_hi = (bit<8>) r[55:48]; m.rv_bu_lo = (bit<16>) r[47:32];
-        m.rv_bb_hi = (bit<8>) r[23:16]; m.rv_bb_lo = (bit<16>) r[15:0];
-        m.data_bu_hi = m.rv_bu_hi; m.data_bu_lo = m.rv_bu_lo;
-        m.rv_bu24 = (bit<24>) (m.rv_bu_hi ++ m.rv_bu_lo);
-        m.rv_bb24 = (bit<24>) (m.rv_bb_hi ++ m.rv_bb_lo);
+    table t_boundary_low {
+        actions = { a_boundary_low; }
+        default_action = a_boundary_low();
+        size = 1;
     }
-    action a_boundary_noop() { }
-    table t_boundary_state {
-        key = { m.is_control : exact; m.subtype : ternary; }
-        actions = {
-            a_boundary_set; a_boundary_clr; a_boundary_peek;
-            a_boundary_noop;
-        }
-        const entries = {
-            (1w0, 8w0x00 &&& 8w0x00) : a_boundary_peek();
-            (1w1, CTRL_SPEND_CLAIM) : a_boundary_set();
-            (1w1, CTRL_CLEAR_ACK)   : a_boundary_clr();
-        }
-        size = 16;
-        default_action = a_boundary_noop();
+
+    action a_boundary_hi_commit() {
+        m.rv_boundary_hi = boundary_hi_commit_ra.execute(m.ctx);
     }
+    table t_boundary_hi_commit {
+        actions = { a_boundary_hi_commit; }
+        default_action = a_boundary_hi_commit();
+        size = 1;
+    }
+
+    action a_boundary_unpack() {
+        bit<32> hi = m.rv_boundary_hi;
+        bit<32> lo = m.rv_boundary_lo;
+        m.boundaries_valid = (bit<1>) hi[31:31];
+        m.rv_bu_hi = (bit<8>) hi[23:16];
+        m.rv_bu_lo = (bit<16>) hi[15:0];
+        m.data_bu_hi = (bit<8>) hi[23:16];
+        m.data_bu_lo = (bit<16>) hi[15:0];
+        m.rv_bu24 = (bit<24>) (hi[23:16] ++ hi[15:0]);
+        m.rv_bb_hi = (bit<8>) lo[23:16];
+        m.rv_bb_lo = (bit<16>) lo[15:0];
+        m.rv_bb24 = (bit<24>) (lo[23:16] ++ lo[15:0]);
+    }
+    table t_boundary_unpack {
+        actions = { a_boundary_unpack; }
+        default_action = a_boundary_unpack();
+        size = 1;
+    }
+
     action a_owner_peek() {
         bit<32> r = owner_peek_ra.execute(m.ctx);
         m.old_owner_state = (bit<8>) r[31:24];
@@ -1154,153 +1163,302 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         size = 1;
     }
 
-    action a_ledger_derive_request() {
-        bit<8> nq = m.old_q + m.q_cfg;
-        bit<8> nh = m.old_h + (bit<8>) m.h_cfg[7:0];
-        bit<8> old_code = (bit<8>) m.rv_ledger[4:0];
-        bit<8> new_code = (old_code == 8w0) ? 8w1 : old_code;
-        m.q_full = (nq > (bit<8>) QMAX);
-        m.h_full = (nh > (bit<8>) HMAX);
+    /* Unconditional arithmetic only.  Saturation and branch selection happen in
+     * the apply block; packing crosses another action boundary. */
+    /* One arithmetic table and one TCAM pack/authorize table replace the old
+     * branchy action.  Keep borrow/capability results as separate one-bit PHV
+     * fields; assembling them with constants in one SALU action creates an
+     * illegal mixed-operand byte on Tofino2. */
+    action a_ledger_prep_request() {
+        bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
+        bit<9> dq = (1w0 ++ m.old_q) + (1w0 ++ m.q_cfg);
+        bit<17> dh = (9w0 ++ m.old_h) + (9w0 ++ hcfg);
+        m.q_new = (bit<8>) dq[7:0];
+        m.h_expected = dh[15:0];
+        m.pool_new = m.old_pool;
         m.pool_ok = 1w1;
-        m.ledger_new = (bit<32>)
-            (4w0 ++ m.old_pool ++ nq ++ nh ++ new_code[4:0]);
+        m.q_full = dq[8:8];
+        m.h_full = dh[16:16];
+        m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
-    action a_ledger_derive_claim() {
-        bit<8> new_pool = m.old_pool + 8w1;
-        bit<8> rq = (m.old_q >= m.q_cfg) ? (m.old_q - m.q_cfg) : 8w0;
-        bit<8> rh = (m.old_h >= (bit<8>) m.h_cfg[7:0]) ?
-                    (m.old_h - (bit<8>) m.h_cfg[7:0]) : 8w0;
-        bit<8> old_code = (bit<8>) m.rv_ledger[4:0];
-        bit<8> refund_code = ((rq == 8w0) && (rh == 8w0) &&
-                              (m.old_pool == 8w0)) ? 8w0 : old_code;
-        m.pool_ok = (m.old_pool < (bit<8>) POOL_FIFOS);
-        m.q_full = 1w1;
-        m.h_full = 1w1;
-        m.ledger_claim_new = (bit<32>)
-            (4w0 ++ new_pool ++ m.old_q ++ m.old_h ++ 5w2);
-        m.ledger_refund_new = (bit<32>)
-            (4w0 ++ m.old_pool ++ rq ++ rh ++ refund_code[4:0]);
-        m.ledger_new = (m.context_ok == 1w1) ?
-                       m.ledger_claim_new : m.ledger_refund_new;
+    action a_ledger_prep_claim() {
+        bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
+        bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
+        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        bit<9> dcap = (1w0 ++ m.old_pool) -
+                      (1w0 ++ (bit<8>) POOL_FIFOS);
+        m.q_new = m.old_q - m.q_cfg;
+        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.pool_new = m.old_pool + 8w1;
+        m.pool_ok = dcap[8:8];
+        m.q_full = dq[8:8];
+        m.h_full = dh[16:16];
+        m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
-    action a_ledger_derive_return() {
-        bit<8> nq = (m.old_q >= m.q_cfg) ? (m.old_q - m.q_cfg) : 8w0;
-        bit<8> nh = (m.old_h >= (bit<8>) m.h_cfg[7:0]) ?
-                    (m.old_h - (bit<8>) m.h_cfg[7:0]) : 8w0;
-        bit<8> old_code = (bit<8>) m.rv_ledger[4:0];
-        bit<8> new_code = ((nq == 8w0) && (nh == 8w0) &&
-                           (m.old_pool == 8w0)) ? 8w0 : old_code;
-        m.q_full = 1w1; m.h_full = 1w1; m.pool_ok = 1w1;
-        m.ledger_new = (bit<32>)
-            (4w0 ++ m.old_pool ++ nq ++ nh ++ new_code[4:0]);
+    action a_ledger_prep_return() {
+        bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
+        bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
+        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        m.q_new = m.old_q - m.q_cfg;
+        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.pool_new = m.old_pool;
+        m.pool_ok = 1w1;
+        m.q_full = dq[8:8];
+        m.h_full = dh[16:16];
+        m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
-    action a_ledger_derive_clear() {
-        bit<8> nq = (m.old_q >= m.q_cfg) ? (m.old_q - m.q_cfg) : 8w0;
-        bit<8> nh = (m.old_h >= (bit<8>) m.h_cfg[7:0]) ?
-                    (m.old_h - (bit<8>) m.h_cfg[7:0]) : 8w0;
-        bit<8> npool = (m.old_pool > 8w0) ? (m.old_pool - 8w1) : 8w0;
-        bit<8> old_code = (bit<8>) m.rv_ledger[4:0];
-        bit<8> new_code = ((nq == 8w0) && (nh == 8w0) &&
-                           (npool == 8w0)) ? 8w0 : old_code;
-        m.q_full = 1w1; m.h_full = 1w1; m.pool_ok = 1w1;
-        m.ledger_new = (bit<32>)
-            (4w0 ++ npool ++ nq ++ nh ++ new_code[4:0]);
+    action a_ledger_prep_clear() {
+        bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
+        bit<9> dq = (1w0 ++ m.old_q) - (1w0 ++ m.q_cfg);
+        bit<17> dh = (9w0 ++ m.old_h) - (9w0 ++ hcfg);
+        bit<9> dp = (1w0 ++ m.old_pool) - 9w1;
+        m.q_new = m.old_q - m.q_cfg;
+        m.h_expected = 8w0 ++ (m.old_h - hcfg);
+        m.pool_new = m.old_pool - 8w1;
+        m.pool_ok = dp[8:8];
+        m.q_full = dq[8:8];
+        m.h_full = dh[16:16];
+        m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
-    action a_ledger_derive_noop() {
-        m.q_full = 1w1; m.h_full = 1w1; m.pool_ok = 1w1;
+    action a_ledger_prep_noop() {
+        m.q_new = m.old_q;
+        m.h_expected = 8w0 ++ m.old_h;
+        m.pool_new = m.old_pool;
+        m.pool_ok = 1w1;
+        m.q_full = 1w0;
+        m.h_full = 1w0;
+        m.owner_code = (bit<8>) m.rv_ledger[4:0];
     }
-    table t_ledger_derive {
+    table t_ledger_math {
         key = { m.subtype : exact; }
         actions = {
-            a_ledger_derive_request; a_ledger_derive_claim;
-            a_ledger_derive_return; a_ledger_derive_clear;
-            a_ledger_derive_noop;
+            a_ledger_prep_request; a_ledger_prep_claim;
+            a_ledger_prep_return; a_ledger_prep_clear;
+            a_ledger_prep_noop;
         }
         const entries = {
-            CTRL_REQUEST       : a_ledger_derive_request();
-            CTRL_SPEND_CLAIM   : a_ledger_derive_claim();
-            CTRL_RETURN_UNUSED : a_ledger_derive_return();
-            CTRL_CLEAR_ACK     : a_ledger_derive_clear();
+            CTRL_REQUEST       : a_ledger_prep_request();
+            CTRL_SPEND_CLAIM   : a_ledger_prep_claim();
+            CTRL_RETURN_UNUSED : a_ledger_prep_return();
+            CTRL_CLEAR_ACK     : a_ledger_prep_clear();
         }
         size = 16;
-        default_action = a_ledger_derive_noop();
+        default_action = a_ledger_prep_noop();
     }
 
-    action a_owner_commit_request() {
-        bit<32> r = owner_set_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_GRANTED;
-            m.rv_owner = m.owner_new;
-            m.owner_written = 1w1; m.owner_code = 8w1;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+    action a_ledger_pack_noop() { }
+    action a_req_admit_code0() {
+        m.owner_code = 8w1; m.req_valid = 1w1;
+        m.q_full = 1w0; m.h_full = 1w0; m.pool_ok = 1w1;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
     }
-    action a_owner_commit_claim() {
-        bit<32> r = owner_set_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_CLAIMED;
-            m.rv_owner = m.owner_new;
-            m.owner_written = 1w1; m.owner_code = 8w2;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+    action a_req_admit_keep() {
+        m.req_valid = 1w1;
+        m.q_full = 1w0; m.h_full = 1w0; m.pool_ok = 1w1;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
     }
-    action a_owner_commit_claim_reject() {
-        bit<32> r = owner_clear_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_FREE; m.rv_owner = 32w0;
-            m.owner_written = 1w1; m.owner_code = 8w5;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+    action a_claim_ok() {
+        m.pool_ok = 1w1; m.owner_code = 8w2;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.old_q ++ m.old_h ++ 5w2);
     }
-    action a_owner_commit_return() {
-        bit<32> r = owner_clear_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_FREE; m.rv_owner = 32w0;
-            m.owner_written = 1w1; m.owner_code = 8w3;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+    action a_refund_qq_hh() {
+        m.pool_ok = 1w1;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.old_pool ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
     }
-    action a_owner_commit_clear() {
-        bit<32> r = owner_clear_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_FREE; m.rv_owner = 32w0;
-            m.owner_written = 1w1; m.owner_code = 8w4;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+    action a_refund_zq_hh() {
+        m.pool_ok = 1w1; m.q_new = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.old_pool ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
     }
-    action a_owner_commit_tail() {
+    action a_refund_qq_zh() {
+        m.pool_ok = 1w1; m.h_expected = 16w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.old_pool ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_refund_zq_zh() {
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.old_pool ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_refund_retire() {
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.owner_code = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.old_pool ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ 5w0);
+    }
+
+    action a_clear_qq_hh_keep_pool() {
+        m.pool_ok = 1w1;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_zq_hh_keep_pool() {
+        m.pool_ok = 1w1; m.q_new = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_qq_zh_keep_pool() {
+        m.pool_ok = 1w1; m.h_expected = 16w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_zq_zh_keep_pool() {
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_qq_hh_zero_pool() {
+        m.pool_ok = 1w1; m.pool_new = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_zq_hh_zero_pool() {
+        m.pool_ok = 1w1; m.q_new = 8w0; m.pool_new = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_qq_zh_zero_pool() {
+        m.pool_ok = 1w1; m.h_expected = 16w0; m.pool_new = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ m.owner_code[4:0]);
+    }
+    action a_clear_zq_zh_zero_pool() {
+        m.pool_ok = 1w1; m.q_new = 8w0; m.h_expected = 16w0;
+        m.pool_new = 8w0; m.owner_code = 8w0;
+        m.ledger_new = (bit<32>)
+            (4w0 ++ m.pool_new ++ m.q_new ++
+             (bit<8>) m.h_expected[7:0] ++ 5w0);
+    }
+
+    table t_ledger_pack {
+        key = {
+            m.subtype            : exact;
+            m.context_ok         : exact;
+            m.pool_ok            : exact;
+            m.q_full             : exact;
+            m.h_full             : exact;
+            m.old_pool           : ternary;
+            m.q_new              : ternary;
+            m.h_expected[15:8]   : ternary;
+            m.h_expected[7:0]    : ternary;
+            m.rv_ledger[4:0]     : ternary;
+        }
+        actions = {
+            a_ledger_pack_noop;
+            a_req_admit_code0; a_req_admit_keep;
+            a_claim_ok;
+            a_refund_qq_hh; a_refund_zq_hh;
+            a_refund_qq_zh; a_refund_zq_zh; a_refund_retire;
+            a_clear_qq_hh_keep_pool; a_clear_zq_hh_keep_pool;
+            a_clear_qq_zh_keep_pool; a_clear_zq_zh_keep_pool;
+            a_clear_qq_hh_zero_pool; a_clear_zq_hh_zero_pool;
+            a_clear_qq_zh_zero_pool; a_clear_zq_zh_zero_pool;
+        }
+        const entries = {
+            /* REQUEST: no q/h carry, q in 0..16 and h in 0..240.
+             * Ternary masks split the byte ranges into TCAM prefixes. */
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x00 &&& 8w0x80, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x80 &&& 8w0xC0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xC0 &&& 8w0xE0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xE0 &&& 8w0xF0, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0,                8w240, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0,                8w240, 5w0) : a_req_admit_code0();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x00 &&& 8w0x80, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0x80 &&& 8w0xC0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xC0 &&& 8w0xE0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0, 8w0xE0 &&& 8w0xF0, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _, 8w0x00 &&& 8w0xF0, 8w0,                8w240, _) : a_req_admit_keep();
+            (CTRL_REQUEST, 1w1, 1w1, 1w0, 1w0, _,                 8w16, 8w0,                8w240, _) : a_req_admit_keep();
+
+            (CTRL_SPEND_CLAIM,   1w0, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, 8w0, _) : a_refund_retire();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, 8w0, 8w0, 8w0, 8w0, _) : a_refund_retire();
+
+            (CTRL_SPEND_CLAIM, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_claim_ok();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w0, _, _, _, _, _) : a_refund_qq_hh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w0, _, _, _, _, _) : a_refund_zq_hh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w0, 1w1, _, _, _, _, _) : a_refund_qq_zh();
+            (CTRL_SPEND_CLAIM, 1w0, 1w1, 1w1, 1w1, _, _, _, _, _) : a_refund_zq_zh();
+
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_refund_qq_hh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w0, _, _, _, _, _) : a_refund_zq_hh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w0, 1w1, _, _, _, _, _) : a_refund_qq_zh();
+            (CTRL_RETURN_UNUSED, 1w1, 1w1, 1w1, 1w1, _, _, _, _, _) : a_refund_zq_zh();
+
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w0, _, _, _, _, _) : a_clear_qq_hh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w0, _, _, _, _, _) : a_clear_zq_hh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w0, 1w1, _, _, _, _, _) : a_clear_qq_zh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w1, 1w1, 1w1, _, _, _, _, _) : a_clear_zq_zh_keep_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w0, _, _, _, _, _) : a_clear_qq_hh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w0, _, _, _, _, _) : a_clear_zq_hh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w0, 1w1, _, _, _, _, _) : a_clear_qq_zh_zero_pool();
+            (CTRL_CLEAR_ACK, 1w1, 1w0, 1w1, 1w1, _, _, _, _, _) : a_clear_zq_zh_zero_pool();
+        }
+        size = 128;
+        default_action = a_ledger_pack_noop();
+    }
+
+    action a_owner_exec_request() {
+        m.owner_attempt = 1w1;
+        m.owner_expected = 32w0;
+        m.owner_new = (bit<32>)
+            (ST_GRANTED ++ (bit<24>) m.rv_grant[23:0]);
+        m.rv_owner = owner_set_ra.execute(m.ctx);
+    }
+    action a_owner_exec_claim() {
+        m.owner_attempt = 1w1;
+        m.rv_owner = owner_set_ra.execute(m.ctx);
+    }
+    action a_owner_exec_claim_reject() {
+        m.owner_attempt = 1w1;
+        m.owner_new = 32w0;
+        m.rv_owner = owner_clear_ra.execute(m.ctx);
+    }
+    action a_owner_exec_return() {
+        m.owner_attempt = 1w1;
+        m.owner_new = 32w0;
+        m.rv_owner = owner_clear_ra.execute(m.ctx);
+    }
+    action a_owner_exec_clear() {
+        m.owner_attempt = 1w1;
+        m.owner_new = 32w0;
+        m.rv_owner = owner_clear_ra.execute(m.ctx);
+    }
+    action a_owner_exec_tail() {
+        m.owner_attempt = 1w1;
         m.owner_expected = (bit<32>)
             ((bit<8>) m.old_owner_state ++ (bit<24>) m.grant[23:0]);
         m.owner_new = (bit<32>) (ST_OPEN ++ (bit<24>) m.grant[23:0]);
-        bit<32> r = owner_set_ra.execute(m.ctx);
-        if (r == m.owner_expected) {
-            m.owner_state = ST_OPEN;
-            m.rv_owner = m.owner_new;
-            m.owner_written = 1w1; m.owner_code = 8w6;
-        } else {
-            m.owner_state = (bit<8>) r[31:24];
-            m.rv_owner = r;
-            m.owner_written = 1w0; m.owner_code = 8w0;
-        }
+        m.rv_owner = owner_set_ra.execute(m.ctx);
     }
-    action a_owner_commit_noop() {
+    action a_owner_exec_noop() {
+        m.owner_attempt = 1w0;
         m.rv_owner = (bit<32>) (m.owner_state ++ (bit<24>) m.grant[23:0]);
-        m.owner_written = 1w0; m.owner_code = 8w0;
     }
 
     table t_owner_commit {
@@ -1317,34 +1475,33 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             m.is_succ          : exact;
         }
         actions = {
-            a_owner_commit_request; a_owner_commit_claim;
-            a_owner_commit_claim_reject;
-            a_owner_commit_return; a_owner_commit_clear;
-            a_owner_commit_tail; a_owner_commit_noop;
+            a_owner_exec_request; a_owner_exec_claim;
+            a_owner_exec_claim_reject;
+            a_owner_exec_return; a_owner_exec_clear;
+            a_owner_exec_tail; a_owner_exec_noop;
         }
         const entries = {
             (1w1, CTRL_REQUEST,       ST_FREE,    1w1, 1w0, 1w1, 1w0, 1w0, 1w0, 1w0)
-                : a_owner_commit_request();
+                : a_owner_exec_request();
             (1w1, CTRL_SPEND_CLAIM,   ST_GRANTED, 1w0, 1w1, 1w1, 1w1, 1w0, 1w0, 1w0)
-                : a_owner_commit_claim();
+                : a_owner_exec_claim();
             (1w1, CTRL_SPEND_CLAIM,   ST_GRANTED, 1w0, 1w1, 1w0, 1w1, 1w0, 1w0, 1w0)
-                : a_owner_commit_claim_reject();
+                : a_owner_exec_claim_reject();
             (1w1, CTRL_RETURN_UNUSED, ST_GRANTED, 1w0, 1w1, 1w1, 1w0, 1w0, 1w0, 1w0)
-                : a_owner_commit_return();
+                : a_owner_exec_return();
             (1w1, CTRL_CLEAR_ACK,     ST_CLAIMED, 1w0, 1w1, 1w1, 1w0, 1w1, 1w0, 1w0)
-                : a_owner_commit_clear();
+                : a_owner_exec_clear();
             (1w1, CTRL_CLEAR_ACK,     ST_OPEN,    1w0, 1w1, 1w1, 1w0, 1w1, 1w0, 1w0)
-                : a_owner_commit_clear();
-            (1w0, 8w0,                 ST_CLAIMED, 1w0, 1w1, 1w1, 1w0, 1w0, 1w1, 1w0)
-                : a_owner_commit_tail();
+                : a_owner_exec_clear();
+            (1w0, 8w0,                 ST_CLAIMED, 1w0, 1w1, 1w1, 1w1, 1w0, 1w1, 1w0)
+                : a_owner_exec_tail();
         }
         size = 128;
-        default_action = a_owner_commit_noop();
+        default_action = a_owner_exec_noop();
     }
 
     action a_ledger_commit_request() { ledger_set_ra.execute(m.ledger_idx); }
     action a_ledger_commit_claim() {
-        m.ledger_new = m.ledger_claim_new;
         ledger_claim_add_ra.execute(m.ledger_idx);
     }
     action a_ledger_commit_refund() { ledger_clear_ra.execute(m.ledger_idx); }
@@ -1423,7 +1580,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             m.context_ok     : exact;
             m.pool_ok        : exact;
             m.clear_ready    : exact;
-            m.owner_written  : exact;
+            m.owner_written  : ternary;
         }
         actions = { a_cur_arm; a_cur_clear; a_cur_data_tail; a_cur_data_succ; a_cur_noop; }
         const entries = {
@@ -2156,20 +2313,32 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         hdr.rc_data.opcode = OP_TAIL[3:0];
         hdr.rc_data.eflags = 8w0;
     }
-    action a_rcdata_succ_tag() {
+    action a_rcdata_succ_tag_const() {
         hdr.rc_data.version = 4w1;
         hdr.rc_data.opcode = OP_REROUTED[3:0];
-        hdr.rc_data.eflags = (bit<8>) m.end_flag;
+        hdr.rc_data.eflags = 8w0;
+    }
+    action a_rcdata_succ_end() {
+        hdr.rc_data.eflags[0:0] = m.end_flag;
     }
     action a_rcdata_tag_noop() { }
     table t_rcdata_src {
         key = { m.src_cls : exact; }
-        actions = { a_rcdata_tail_tag; a_rcdata_succ_tag; a_rcdata_tag_noop; }
+        actions = { a_rcdata_tail_tag; a_rcdata_succ_tag_const; a_rcdata_tag_noop; }
         const entries = {
             8w1 : a_rcdata_tail_tag();
-            8w2 : a_rcdata_succ_tag();
+            8w2 : a_rcdata_succ_tag_const();
         }
         size = 8;
+        default_action = a_rcdata_tag_noop();
+    }
+    table t_rcdata_succ_end {
+        key = { m.src_cls : exact; m.end_flag : exact; }
+        actions = { a_rcdata_succ_end; a_rcdata_tag_noop; }
+        const entries = {
+            (8w2, 1w1) : a_rcdata_succ_end();
+        }
+        size = 4;
         default_action = a_rcdata_tag_noop();
     }
 
@@ -2394,9 +2563,10 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             m.ctrl_b = hdr.rc_control.boundary_end;
         }
         if (m.is_control == 1w1) {
-                m.boundary_pair =
-                (1w1 ++ 7w0 ++ hdr.rc_control.boundary_start) ++
-                (8w0 ++ hdr.rc_control.boundary_end);
+            m.boundary_hi_word =
+                (bit<32>) (1w1 ++ 7w0 ++ hdr.rc_control.boundary_start);
+            m.boundary_lo_word =
+                (bit<32>) (8w0 ++ hdr.rc_control.boundary_end);
         }
         if (hdr.rc_data.isValid()) {
             m.is_rcdata = 1w1;
@@ -2486,27 +2656,79 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
                         t_clear_guard.apply();
 
                         t_ledger_peek.apply();
-                        t_ledger_derive.apply();
+                        m.pool_ok = 1w0;
+                        m.q_full = 1w1;
+                        m.h_full = 1w1;
                         m.req_valid = 1w0;
+                        t_ledger_math.apply();
+                        t_ledger_pack.apply();
                         if (m.subtype == CTRL_REQUEST &&
-                            m.q_cfg != 8w0 && m.h_cfg != 16w0 &&
-                            m.context_ok == 1w1 &&
-                            m.q_full == 1w0 && m.h_full == 1w0) {
-                            m.req_valid = 1w1;
+                            (m.q_cfg == 8w0 || m.h_cfg == 16w0 ||
+                             m.context_ok == 1w0)) {
+                            m.req_valid = 1w0;
                         }
-
                         m.grant_en = 1w0;
                         if (m.subtype == CTRL_REQUEST && m.req_valid == 1w1) {
                             m.grant_en = 1w1;
                         }
                         t_grant.apply();
-                        t_owner_req_candidate.apply();
                         t_boundary_state.apply();
+                        t_boundary_guard.apply();
+                        if (m.is_control == 1w1 &&
+                            m.subtype == CTRL_SPEND_CLAIM &&
+                            m.rv_boundary_hi == 32w0 &&
+                            m.context_ok == 1w1 &&
+                            m.pool_ok == 1w1) {
+                            m.boundary_arm = 1w1;
+                        }
+                        t_boundary_low.apply();
+                        t_boundary_hi_commit.apply();
+                        t_boundary_unpack.apply();
                         t_owner_peek.apply();
                         if ((bit<24>) m.rv_owner[23:0] == (bit<24>) m.grant[23:0]) {
                             m.grant_eq = 1w1;
                         }
                         t_owner_commit.apply();
+                        if (m.owner_attempt == 1w0) {
+                            m.owner_state = m.old_owner_state;
+                            m.rv_owner = (bit<32>)
+                                (m.old_owner_state ++
+                                 (bit<24>) m.grant[23:0]);
+                            m.owner_written = 1w0;
+                            m.owner_code = 8w0;
+                        } else if (m.rv_owner == m.owner_expected) {
+                            m.owner_written = 1w1;
+                            if (m.is_control == 1w0) {
+                                m.owner_state = ST_OPEN;
+                                m.rv_owner = m.owner_new;
+                                m.owner_code = 8w6;
+                            } else if (m.subtype == CTRL_REQUEST) {
+                                m.owner_state = ST_GRANTED;
+                                m.rv_owner = m.owner_new;
+                                m.owner_code = 8w1;
+                            } else if (m.subtype == CTRL_SPEND_CLAIM &&
+                                       m.context_ok == 1w1) {
+                                m.owner_state = ST_CLAIMED;
+                                m.rv_owner = m.owner_new;
+                                m.owner_code = 8w2;
+                            } else if (m.subtype == CTRL_SPEND_CLAIM) {
+                                m.owner_state = ST_FREE;
+                                m.rv_owner = 32w0;
+                                m.owner_code = 8w5;
+                            } else if (m.subtype == CTRL_RETURN_UNUSED) {
+                                m.owner_state = ST_FREE;
+                                m.rv_owner = 32w0;
+                                m.owner_code = 8w3;
+                            } else {
+                                m.owner_state = ST_FREE;
+                                m.rv_owner = 32w0;
+                                m.owner_code = 8w4;
+                            }
+                        } else {
+                            m.owner_state = (bit<8>) m.rv_owner[31:24];
+                            m.owner_written = 1w0;
+                            m.owner_code = 8w0;
+                        }
                         t_ledger_commit.apply();
                         t_fence_state.apply();
                         t_cursor_setup.apply();
@@ -2529,6 +2751,17 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
                             m.cur_cls = 8w8;
 
                             t_boundary_state.apply();
+                            t_boundary_guard.apply();
+                            if (m.is_control == 1w1 &&
+                                m.subtype == CTRL_SPEND_CLAIM &&
+                                m.rv_boundary_hi == 32w0 &&
+                                m.context_ok == 1w1 &&
+                                m.pool_ok == 1w1) {
+                                m.boundary_arm = 1w1;
+                            }
+                            t_boundary_low.apply();
+                            t_boundary_hi_commit.apply();
+                            t_boundary_unpack.apply();
                             t_tag_relative_wide.apply();
                             t_owner_peek.apply();
                             if ((bit<24>) m.rv_owner[23:0] == (bit<24>) m.grant[23:0]) {
@@ -2536,6 +2769,46 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
                             }
                             t_tag_class.apply();
                             t_owner_commit.apply();
+                        if (m.owner_attempt == 1w0) {
+                                m.owner_state = m.old_owner_state;
+                                m.rv_owner = (bit<32>)
+                                    (m.old_owner_state ++
+                                     (bit<24>) m.grant[23:0]);
+                                m.owner_written = 1w0;
+                                m.owner_code = 8w0;
+                            } else if (m.rv_owner == m.owner_expected) {
+                                m.owner_written = 1w1;
+                                if (m.is_control == 1w0) {
+                                    m.owner_state = ST_OPEN;
+                                    m.rv_owner = m.owner_new;
+                                    m.owner_code = 8w6;
+                                } else if (m.subtype == CTRL_REQUEST) {
+                                    m.owner_state = ST_GRANTED;
+                                    m.rv_owner = m.owner_new;
+                                    m.owner_code = 8w1;
+                                } else if (m.subtype == CTRL_SPEND_CLAIM &&
+                                           m.context_ok == 1w1) {
+                                    m.owner_state = ST_CLAIMED;
+                                    m.rv_owner = m.owner_new;
+                                    m.owner_code = 8w2;
+                                } else if (m.subtype == CTRL_SPEND_CLAIM) {
+                                    m.owner_state = ST_FREE;
+                                    m.rv_owner = 32w0;
+                                    m.owner_code = 8w5;
+                                } else if (m.subtype == CTRL_RETURN_UNUSED) {
+                                    m.owner_state = ST_FREE;
+                                    m.rv_owner = 32w0;
+                                    m.owner_code = 8w3;
+                                } else {
+                                    m.owner_state = ST_FREE;
+                                    m.rv_owner = 32w0;
+                                    m.owner_code = 8w4;
+                                }
+                            } else {
+                                m.owner_state = (bit<8>) m.rv_owner[31:24];
+                                m.owner_written = 1w0;
+                                m.owner_code = 8w0;
+                            }
 
                             t_cursor_setup.apply();
                             t_cursor_state.apply();
@@ -2565,6 +2838,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
                             t_rcdata_const_hi.apply();
                             t_rcdata_nonce_hi.apply();
                             t_rcdata_src.apply();
+                            t_rcdata_succ_end.apply();
                             exit;
                         }
                     }
