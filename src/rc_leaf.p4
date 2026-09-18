@@ -690,9 +690,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     };
 
     /* Packed atomic cursor word:
-     * [31:24]=phase, [23:16]=expected PSN high, [15:0]=expected PSN low.
-     * The earlier split form needed three peeks and three CAS tables on the
-     * destination critical path; this form uses one read and one atomic CAS. */
+     * [31:24]=phase, [23:16]=expected PSN high, [15:0]=expected PSN low. */
     Register<bit<32>, bit<32>>(CONTEXT_COUNT, 32w0x00FFFFFF) cursor_reg;
     RegisterAction<bit<32>, bit<32>, bit<32>>(cursor_reg) cur_clear_ra = {
         void apply(inout bit<32> s, out bit<32> rv) {
@@ -1064,9 +1062,8 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         default_action = a_grant_skip();
     }
 
-    /* Five narrow tables avoid the unsupported >32-bit SALU return.  A
-     * RegisterAction result is carried as a whole 32-bit metadata word; all
-     * slicing happens only after crossing another table boundary. */
+    /* Carry RegisterAction results as whole 32-bit metadata words; slice
+     * only after crossing another table boundary. */
     action a_boundary_hi_pre() {
         m.rv_boundary_hi = boundary_hi_peek_clr_ra.execute(m.ctx);
     }
@@ -1167,10 +1164,9 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
 
     /* Unconditional arithmetic only.  Saturation and branch selection happen in
      * the apply block; packing crosses another action boundary. */
-    /* One arithmetic table and one TCAM pack/authorize table replace the old
-     * branchy action.  Keep borrow/capability results as separate one-bit PHV
-     * fields; assembling them with constants in one SALU action creates an
-     * illegal mixed-operand byte on Tofino2. */
+    /* Keep borrow/capability results as separate one-bit PHV fields;
+     * assembling them with constants in one SALU action creates an illegal
+     * mixed-operand byte on Tofino2. */
     action a_ledger_prep_request() {
         bit<8> hcfg = (bit<8>) m.h_cfg[7:0];
         bit<9> dq = (1w0 ++ m.old_q) + (1w0 ++ m.q_cfg);
@@ -1727,9 +1723,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         default_action = a_marker_fence_noop();
     }
 
-    /* Shared narrow PSN classifier actions.  The source Gatekeeper and
-     * feeds its final classifier directly, but the source Gatekeeper path
-     * still uses these in its u/b relative-position tables. */
     action a_delta_zero() {
         m.delta_zero = 1w1; m.delta_dup = 1w0; m.delta_sign = 1w0;
     }
@@ -1752,7 +1745,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     /* One math table computes packet position against both immutable
      * boundaries and exposes split 24-bit distances.  T2NA action RAM cannot
      * compare metadata in an action, so two tiny match tables below classify
-     * the narrow high/low results.  This replaces six old tables with three. */
+     * the narrow high/low results. */
     action a_tag_relative_wide() {
         bit<24> bu = m.rv_bu24;
         bit<24> bb = m.rv_bb24;
@@ -1774,11 +1767,10 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         size = 1;
     }
 
-    /* One stateful TCAM stage both classifies a tagged packet and performs
-     * the destination owner transition.  Merging the former tag classifier
-     * and owner-data CAS removes one serial dependency on the hot path.  The
-     * positive non-zero 24-bit interval is expanded to seven high-byte and
-     * sixteen low-halfword prefixes per owner state. */
+    /* Classify tagged packets and perform the destination owner transition
+     * in one stateful TCAM stage.  The positive non-zero 24-bit interval is
+     * expanded to seven high-byte and sixteen low-halfword prefixes per
+     * owner state. */
     action a_tag_tail_claimed() {
         m.is_tail = 1w1; m.is_succ = 1w0; m.owner_state = ST_OPEN;
     }
@@ -1907,9 +1899,7 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
 
     /* Final destination-data classifier is also the RC_DATA commit point.
      * It updates FIFO occupancy, counts, strips/delivers buffered packets,
-     * forwards early packets to the TM FIFO, or drops rejects.  Keeping the
-     * commit here removes one late global table from the RC_DATA critical
-     * path. */
+     * forwards early packets to the TM FIFO, or drops rejects. */
     action a_final_data_inorder() {
         m.cur_cls = 8w1; m.verdict = 6w20; m.event = EV_IN_ORDER;
         rc_data_counters.count(EV_IN_ORDER);
@@ -2181,7 +2171,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
             a_ctrl_retire; a_ctrl_reject;
         }
         const entries = {
-            /* alloc_eq OR grant_eq, represented by disjoint ternary cases. */
             (CTRL_REQUEST, ST_GRANTED, 1w1, 1w0)         : a_ctrl_grant_ok();
             (CTRL_REQUEST, ST_GRANTED, 1w0, 1w1)         : a_ctrl_grant_ok();
             (CTRL_REQUEST, ST_GRANTED, 1w1, 1w1)         : a_ctrl_grant_ok();
@@ -2408,11 +2397,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
     }
 
 
-    /* One late commit table.  phv23 used four dependent tables here
-     * (IP length, UDP length, RC_DATA validity and dispatch).  Even after the
-     * critical path had been reduced to 16 tables, those four tables and their
-     * counter/header-rewrite attachments were the only unplaced objects.  Keep
-     * the verdict-to-rewrite/forward/drop decision in a single lookup. */
     action a_commit_drop() {
         rc_counters.count(m.event);
         ig_dprsr.drop_ctl = 3w1;
@@ -2586,9 +2570,8 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
                 m.marker_post = 1w1;
             }
 
-            /* Drain markers do not need context/path tables.  Resolve their
-             * short occ -> fence -> classify -> commit chain before the main
-             * packet graph so they cannot extend the RC_DATA critical path. */
+            /* Drain markers use a short occ -> fence -> classify -> commit
+             * chain and do not need context/path tables. */
             t_occ_marker.apply();
             t_fence_marker.apply();
             t_cls_marker.apply();
@@ -2850,9 +2833,6 @@ control RcIngress(inout headers_t hdr, inout metadata_t m,
         if (m.hit == 1w1) {
             if (m.is_control == 1w1) {
                 if (m.role == ROLE_DST) {
-                    /* A successful drain marker has returned fence to IDLE
-                     * and only runs when occupancy is zero.  No late per-CLEAR
-                     * stateful table is needed here. */
                     m.alloc_hi = 1w0;
                     m.alloc_lo = 1w0;
                     m.alloc_eq = 1w0;
